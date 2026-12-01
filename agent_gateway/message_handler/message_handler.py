@@ -4099,14 +4099,17 @@ class MessageHandler(ABC):
             else:
                 body_data = dict(body_data)
                 cron_payload["data"] = body_data
+            owner_routing: dict[str, str] = {}
             if isinstance(wire_metadata, dict):
                 for src_key, dst_key in (
                     ("_jiuwenswarm_cron_owner_group_id", "group_id"),
                     ("_jiuwenswarm_cron_owner_bot_id", "bot_id"),
                 ):
                     pushed = str(wire_metadata.get(src_key) or "").strip()
-                    if pushed and not str(body_data.get(dst_key) or "").strip():
-                        body_data[dst_key] = pushed
+                    if pushed:
+                        owner_routing[dst_key] = pushed
+                        if not str(body_data.get(dst_key) or "").strip():
+                            body_data[dst_key] = pushed
             await self._handle_cron_push_payload(
                 payload=cron_payload,
                 request_id=rid,
@@ -4114,6 +4117,7 @@ class MessageHandler(ABC):
                 session_id=session_id,
                 metadata=bus_metadata,
                 user_id=mapped_owner or pushed_owner or None,
+                owner_routing=owner_routing,
             )
             return
         if self._is_terminal_stream_chunk(chunk):
@@ -4347,6 +4351,7 @@ class MessageHandler(ABC):
         session_id: str | None,
         metadata: dict[str, Any] | None,
         user_id: str | None = None,
+        owner_routing: dict[str, str] | None = None,
     ) -> None:
         cc = self._cron_controller
         if cc is None:
@@ -4375,7 +4380,7 @@ class MessageHandler(ABC):
         # 对话里的 cron 工具（list/get/update/…）通常不带 group_id/bot_id；
         # 空值会被 controller normalize 成 default，企业版任务筛不中 → 列表空。
         # 查询类：override=False，只补洞，保留 wire/body 已带的真实租户。
-        # create：见下方硬覆盖——必须以 chat routing 为准，防 LLM 幻觉跨租户写入。
+        # create 使用下方从会话上下文和 AgentServer 属主字段解析的可信租户。
         from agent_gateway.common.request_identity import (
             merge_routing_into_params,
             web_routing_identity,
@@ -4404,8 +4409,20 @@ class MessageHandler(ABC):
                     continue
                 if current in {"", "default"} and not routed:
                     params.pop(key, None)
-        tenant_group_id = str(params.get("group_id") or "")
-        tenant_bot_id = str(params.get("bot_id") or "")
+        chat_routing = web_routing_identity(request_metadata)
+        fallback_routing = owner_routing or {}
+        # Conflicting tenant fields make the push an unsafe source for missing values.
+        if any(
+            chat_routing.get(key) and fallback_routing.get(key)
+            and chat_routing[key] != fallback_routing[key]
+            for key in ("group_id", "bot_id")
+        ):
+            fallback_routing = {}
+        route_group_id = chat_routing.get("group_id") or fallback_routing.get("group_id", "")
+        route_bot_id = chat_routing.get("bot_id") or fallback_routing.get("bot_id", "")
+        enterprise_create = action == "create" and is_enterprise()
+        tenant_group_id = route_group_id if enterprise_create else str(params.get("group_id") or "")
+        tenant_bot_id = route_bot_id if enterprise_create else str(params.get("bot_id") or "")
         logger.info(
             "[MessageHandler] cron push tenant: action=%s user=%s group=%s bot=%s",
             action,
@@ -4447,10 +4464,18 @@ class MessageHandler(ABC):
                 from agent_gateway.common.external_providers import provider
                 from e2a.provider_domains import PROVIDER_DOMAIN_SESSION_METADATA
 
+                route_metadata = None
+                if route_group_id or route_bot_id:
+                    route_metadata = self._cron_ack_route_metadata(
+                        user_id=owner_user_id or None,
+                        group_id=route_group_id,
+                        bot_id=route_bot_id,
+                    )
                 session_metadata = await provider(
                     PROVIDER_DOMAIN_SESSION_METADATA
                 ).get_session_metadata_async(
                     session_id, enable_writeback=False, user_id=owner_user_id or None,
+                    metadata=route_metadata,
                 )
                 if session_metadata.get("cron_id"):
                     raise PermissionError("Cron commands are unavailable in cron execution sessions")
@@ -4507,35 +4532,16 @@ class MessageHandler(ABC):
                 params.pop("_auth_session", None)
                 if auth_session:
                     params["_auth_session"] = auth_session
-                # create 落库的租户身份必须以 Gateway chat routing 为准。
-                # 顶部对查询类用了 override=False（参数优先补洞）；若 create 也
-                # 参数优先，LLM 幻觉/提示注入的他人 group_id/bot_id 会一路透传到
-                # create_job，形成跨租户写入。这里硬覆盖回去。
-                params = merge_routing_into_params(
-                    params,
-                    identity_meta,
-                    override=True,
-                )
-                # Gateway, rather than an AgentServer payload, is authoritative
-                # for the authenticated owner in AgentOS.
+                params = merge_routing_into_params(params, identity_meta, override=True)
                 if owner_user_id:
                     params["user_id"] = owner_user_id
-                if is_enterprise():
-                    identity = web_routing_identity(identity_meta)
-                    for key in ("group_id", "bot_id"):
-                        routed = str(identity.get(key) or "").strip()
-                        if routed:
-                            params[key] = routed
-                            continue
-                        # 没有路由身份时丢掉占位 default，让控制器明确报缺身份，
-                        # 避免拿 bot_id=default 去企业库查出空名单再误报 Unknown model。
-                        if str(params.get(key) or "").strip() in {"", "default"}:
-                            params.pop(key, None)
-                # create 刚把写库身份硬覆盖成 chat routing；顶部 tenant_* 仍是
-                # override=False 时的旧快照（可能含 LLM 注入租户）。回写后再发 ACK，
-                # 保证「落库租户」与「ACK 声明租户」一致。
-                tenant_group_id = str(params.get("group_id") or "")
-                tenant_bot_id = str(params.get("bot_id") or "")
+                if enterprise_create:
+                    if not (tenant_group_id and tenant_bot_id and owner_user_id):
+                        raise PermissionError("enterprise cron requires group_id, bot_id and user_id")
+                    params.update(group_id=tenant_group_id, bot_id=tenant_bot_id)
+                else:
+                    tenant_group_id = str(params.get("group_id") or "")
+                    tenant_bot_id = str(params.get("bot_id") or "")
                 # 从原始请求中获取 mode，覆盖 LLM 工具调用的默认值
                 request_mode = self._stream_modes.get(request_id)
                 if request_mode:
