@@ -20,6 +20,7 @@ from ..core.template.execution_guard_template import ExecutionGuardTemplateServi
 from ..core.template.expert_package_template import ExpertPackageTemplateService
 from ..core.template.extension_config_template import ExtensionConfigTemplateService
 from ..core.template.mcp_template import McpTemplateService
+from ..core.template.source_config_template import SourceConfigTemplateService
 from ..core.template.model_template import ModelTemplateService
 from ..core.template.permissions_template import PermissionsTemplateService
 from ..core.template.react_template import ReactTemplateService
@@ -53,6 +54,8 @@ from ..schemas.template_schemas import (
     ReactTemplateUpdateRequest,
     SkillPrebuiltTemplateCreateRequest,
     SkillPrebuiltTemplateUpdateRequest,
+    SourceConfigTemplateCreateRequest,
+    SourceConfigTemplateUpdateRequest,
 )
 from .deps import build_sync_context, sync_write_data
 from .runtime_notify import trigger_runtime_config_update
@@ -264,6 +267,13 @@ _add_template_crud(
     "mcp",
     McpTemplateCreateRequest,
     McpTemplateUpdateRequest,
+)
+_add_template_crud(
+    "/source-config-templates",
+    SourceConfigTemplateService,
+    "source_config",
+    SourceConfigTemplateCreateRequest,
+    SourceConfigTemplateUpdateRequest,
 )
 _add_template_crud(
     "/agent-templates",
