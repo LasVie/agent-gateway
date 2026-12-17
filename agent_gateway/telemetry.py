@@ -14,9 +14,12 @@ from copy import copy
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import Callable
+from typing import TYPE_CHECKING, Callable
 from urllib.parse import urlsplit, urlunsplit
 from uuid import UUID
+
+if TYPE_CHECKING:
+    from e2a.models import E2AEnvelope
 
 logger = logging.getLogger(__name__)
 
@@ -69,11 +72,12 @@ _TRACESTATE_MEMBER = re.compile(
 _REQUEST_SPAN_NAME = "gw.session.message"
 
 
-# Control-plane RPCs that must never open a sampled trace: page bootstrap,
-# polling, listing, connection lifecycle. Everything else is user work and
-# stays sampled so real user turns are never silently dropped.
+# Mixed-purpose command.goal is classified by action before the root is sampled.
+_GOAL_EXECUTION_ACTIONS = ("set", "resume")
+_GOAL_ACTIONS = (*_GOAL_EXECUTION_ACTIONS, "get", "pause", "clear")
+
+# These methods are always control-plane, regardless of request parameters.
 CONTROL_PLANE_TRACE_METHODS = frozenset({
-    "command.goal",
     "command.status",
     "webui.connection.closed",
     "models.list",
@@ -151,10 +155,9 @@ def _create_request_sampler() -> object:
         whose parent was never exported. An operator policy that records
         nothing stays untouched.
 
-        Southbound spans are deliberately left alone. Capping parentless ADX
-        roots looks like a cheap way to hide background polling, but sandbox
-        creation also runs detached, so the rule removed ADX spans from real
-        user traces while saving only a handful of traces per interval.
+        Detached southbound work (including sandbox creation) follows the
+        root policy. A wait pinned to a different business trace ID must not
+        upgrade the sampling decision of a still-active request.
         """
 
         def __init__(self, delegate: object) -> None:
@@ -176,10 +179,19 @@ def _create_request_sampler() -> object:
 
         @staticmethod
         def _must_stay_unsampled(name: str, attributes: dict | None) -> bool:
+            if name == "adx.environment.wait":
+                # ParentBased already covers ordinary children. An explicit ID
+                # can make this wait a root even inside an unsampled request.
+                owner = current_request_trace()
+                return (owner is not None and not owner.finished
+                        and not owner.span.get_span_context().trace_flags.sampled)
             if name != _REQUEST_SPAN_NAME:
                 return False
-            method = str((attributes or {}).get("method") or "")
-            return bool(method) and method in CONTROL_PLANE_TRACE_METHODS
+            attrs = attributes or {}
+            method = str(attrs.get("method") or "")
+            if method == "command.goal":
+                return attrs.get("goal.action") not in _GOAL_EXECUTION_ACTIONS
+            return method in CONTROL_PLANE_TRACE_METHODS
 
         def get_description(self) -> str:
             return "PlaneSampler{%s}" % getattr(self._delegate, "get_description", lambda: "")()
@@ -284,6 +296,7 @@ class TraceOperation:
     on_finish: Callable[[], None] | None = None
     parent_operation: TraceOperation | None = None
     log_summaries: bool = True
+    is_agent_request: bool = False
     _events_seen: set[str] = field(default_factory=set)
     _event_count: int = 0
 
@@ -396,8 +409,9 @@ class TraceOperation:
         try:
             from opentelemetry.trace import Status, StatusCode
             self.span.set_attribute("gateway.outcome", outcome)
-            self.span.set_attribute("gateway.frames_written", self.written_frames)
-            self.span.set_attribute("gateway.frames_dropped", self.dropped_frames)
+            if not self.is_agent_request:
+                self.span.set_attribute("gateway.frames_written", self.written_frames)
+                self.span.set_attribute("gateway.frames_dropped", self.dropped_frames)
             if reason:
                 self.span.set_attribute("gateway.reason", reason)
             if outcome in ("failed", "timeout"):
@@ -678,6 +692,7 @@ def configure_gateway_telemetry(
 def start_request_trace(
     request_id: str, method: str, *, channel: str, connection_id: str,
     user_id: str = "", session_id: str = "", trace_context: dict | None = None,
+    goal_action: object = None,
 ) -> TraceOperation | None:
     """Continue this request's trace or start a root, unless disabled."""
     if not _runtime or not _runtime.tracer:
@@ -693,6 +708,11 @@ def start_request_trace(
             "connection_id": connection_id,
         }
         attrs["gateway.trace_source"] = source
+        # Head sampling happens at start_span; never attach free-form goal input.
+        if method == "command.goal" and isinstance(goal_action, str):
+            action = goal_action.strip().lower()
+            if action in _GOAL_ACTIONS:
+                attrs["goal.action"] = action
         if session_id:
             attrs["session_id"] = session_id
         safe_user_id = ""
@@ -876,12 +896,45 @@ def trace_operation(
         name, attributes=attributes, root=root, links=links,
         trace_context=trace_context,
     )
+    with _observe_gateway_operation(operation):
+        yield operation
+
+
+@contextmanager
+def unsampled_background_trace(name: str):
+    """Give detached maintenance work a local, non-recording parent.
+
+    ParentBased children inherit the decision. Even with Gateway export off,
+    propagate it on the wire so ADX does not start a sampled trace of its own.
+    """
+    try:
+        from opentelemetry import context, trace
+        from opentelemetry.sdk.trace.id_generator import RandomIdGenerator
+
+        ids = RandomIdGenerator()
+        span = trace.NonRecordingSpan(trace.SpanContext(
+            trace_id=ids.generate_trace_id(), span_id=ids.generate_span_id(),
+            is_remote=False, trace_flags=trace.TraceFlags(0),
+        ))
+        operation = TraceOperation(
+            "", name, "", "", span, trace.set_span_in_context(span, context.Context()),
+            time.monotonic(), log_summaries=False,
+        )
+    except Exception:
+        logger.debug("Unable to create background trace context", exc_info=True)
+        operation = None
+    with _observe_gateway_operation(operation):
+        yield operation
+
+
+@contextmanager
+def _observe_gateway_operation(operation: TraceOperation | None):
     if operation is None:
-        yield None
+        yield
         return
     with bind_request_trace(operation):
         try:
-            yield operation
+            yield
         except asyncio.CancelledError:
             operation.record_outcome("cancelled", reason="cancelled")
             raise
@@ -1077,8 +1130,10 @@ def queue_request_trace(message: object) -> TraceOperation | None:
             if not method:
                 return None
             metadata = getattr(message, "metadata", None) or {}
+            params = getattr(message, "params", None) if method == "command.goal" else None
             return start_request_trace(
                 str(getattr(message, "id", "") or ""), method,
+                goal_action=params.get("action") if isinstance(params, dict) else None,
                 channel=str(getattr(message, "channel_id", "") or ""),
                 connection_id=str(metadata.get("ws_id", "") or ""),
                 session_id=str(getattr(message, "session_id", "") or ""),
@@ -1217,6 +1272,91 @@ def release_queued_message_traces(queue: object, *, requests: bool = False) -> N
         queue.put_nowait(message)
 
 
+def _start_agent_request(
+    owner: TraceOperation, request_id: str, method: str, *, derived: bool,
+) -> TraceOperation | None:
+    """Create a child of the explicit Gateway owner, never an independent E2A root."""
+    if not _runtime or not _runtime.tracer:
+        return None
+    try:
+        from opentelemetry import context, trace
+
+        parent = owner.span.get_span_context()
+        # Unsampled direct calls keep the owner's original wire context. Derived
+        # requests still need their own id and scope, including RECORD_ONLY ones.
+        if not parent.is_valid or (not derived and not parent.trace_flags.sampled):
+            return None
+        attrs = {
+            "request_id": request_id, "method": method,
+            "channel": owner.channel, "channel_id": owner.channel,
+            "rpc.system": "e2a", "rpc.method": method,
+        }
+        if derived:
+            attrs["parent_request_id"] = owner.request_id
+        span = _runtime.tracer.start_span(
+            "gw.agent.request" if derived else "gw.e2a.request",
+            kind=trace.SpanKind.CLIENT, context=owner.context, attributes=attrs,
+        )
+        if not span.get_span_context().is_valid:
+            span.end()
+            return None
+        return TraceOperation(
+            request_id, method, owner.channel, owner.connection_id, span,
+            trace.set_span_in_context(span, context.Context()), time.monotonic(),
+            safe_user_id=owner.safe_user_id, parent_operation=owner,
+            is_agent_request=True, log_summaries=derived,
+        )
+    except Exception:
+        logger.debug("Unable to start agent request trace", exc_info=True)
+        return None
+
+
+@dataclass
+class AgentDeliveryTrace:
+    """One transport call. Keep the request owner bound for its separate writer lifetime."""
+
+    owner: TraceOperation | None
+    client: TraceOperation | None
+    finished: bool = False
+
+    @classmethod
+    def start(cls, envelope: E2AEnvelope) -> AgentDeliveryTrace:
+        owner = current_request_trace()
+        if owner is None or not _matches_envelope_operation(envelope, owner):
+            return cls(None, None)
+        # A derived request (e.g. initial channel sync) already owns its own span.
+        client = owner if owner.is_agent_request else _start_agent_request(
+            owner, owner.request_id, owner.method, derived=False,
+        )
+        if client is not None:
+            client.set_attribute("is_stream", bool(envelope.is_stream))
+            if envelope.session_id:
+                client.set_attribute("session_id", envelope.session_id)
+        return cls(owner, client)
+
+    def event(self, name: str, attributes: dict) -> None:
+        """Preserve existing request events and emit only one local log summary."""
+        if self.owner is not None:
+            self.owner.event(name, attributes)
+        if self.client is not None and self.client is not self.owner:
+            self.client.event(name, attributes)
+
+    def record_failure(self, outcome: str, reason: str) -> None:
+        """Keep transport failures on the request even if the writer later succeeds."""
+        if self.owner is not None:
+            self.owner.record_outcome(outcome, reason=reason)
+        if self.client is not None and self.client is not self.owner:
+            self.client.record_outcome(outcome, reason=reason)
+
+    def finish(self) -> None:
+        """Stop at the terminal response, before stream draining or client writes."""
+        if self.finished:
+            return
+        self.finished = True
+        if self.client is not None:
+            self.client.finish(self.client.outcome)
+
+
 @contextmanager
 def bind_agent_request_trace(envelope: object):
     """Bind an explicitly dispatched request, making a real child if derived."""
@@ -1232,19 +1372,8 @@ def bind_agent_request_trace(envelope: object):
     if owner is not None and (owner.finished or channel != owner.channel):
         owner = None
     if owner is not None and (request_id != owner.request_id or method != owner.method):
-        try:
-            from opentelemetry import context, trace
-            span = _runtime.tracer.start_span("gw.agent.request", context=owner.context, attributes={
-                "request_id": request_id, "parent_request_id": owner.request_id,
-                "method": method, "channel": channel, "channel_id": channel,
-            })
-            child = TraceOperation(request_id, method, channel, owner.connection_id, span,
-                                   trace.set_span_in_context(span, context.Context()), time.monotonic(),
-                                   safe_user_id=owner.safe_user_id, parent_operation=owner)
-            owner = child
-        except Exception:
-            logger.debug("Unable to start derived gateway request trace", exc_info=True)
-            owner = None
+        child = _start_agent_request(owner, request_id, method, derived=True)
+        owner = child
     if owner is None:
         # Keep unrelated third-party SDK contexts intact, but never inject the
         # previous Gateway operation into an unassociated transport call.
@@ -1315,9 +1444,9 @@ def current_trace_env() -> dict[str, str]:
     return env
 
 
-def inject_request_trace(envelope) -> None:
-    """Inject the current W3C traceparent into a matching request envelope."""
-    operation = current_request_trace()
+def inject_request_trace(envelope, *, operation: TraceOperation | None = None) -> None:
+    """Inject a matching delivery or current request's W3C traceparent."""
+    operation = operation or current_request_trace()
     if not _matches_envelope_operation(envelope, operation):
         return
     try:

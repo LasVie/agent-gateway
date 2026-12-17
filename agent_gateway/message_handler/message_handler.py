@@ -40,6 +40,7 @@ from agent_gateway.telemetry import (
     release_response_trace, retain_request_continuation, trace_stage,
 )
 from agent_gateway.channel_manager.base import ChannelType
+from agent_gateway.common.client.agent_client import is_failed_agent_chunk
 from agent_gateway.common.hooks_config import load_hooks_config
 from agent_gateway.common.host_services import (
     install_runtime_wake_handler,
@@ -3561,14 +3562,6 @@ class MessageHandler(ABC):
             return
         attach_message_trace(msg, owner)
 
-    @staticmethod
-    def _is_failed_chunk(chunk: object) -> bool:
-        """Whether a stream chunk represents a failed response."""
-        if getattr(chunk, "ok", True) is False:
-            return True
-        payload = getattr(chunk, "payload", None)
-        return isinstance(payload, dict) and payload.get("event_type") == "chat.error"
-
     async def publish_robot_messages(
         self, msg: "Message", *, should_publish: Callable[[], bool] | None = None,
     ) -> bool:
@@ -6153,7 +6146,8 @@ class MessageHandler(ABC):
                         msg.params["content"] = enriched
         return None
 
-    async def _consume_normalized_messages(self, msg: "Message", result, params: dict, native_params: dict) -> bool:
+    async def _consume_normalized_messages(self, msg: "Message", result, params: dict, native_params: dict) -> None:
+        """Dispatch child copies. The forward loop still owns the original producer."""
         acp_prompt = (
             isinstance(msg.metadata, dict)
             and isinstance(msg.metadata.get("acp"), dict)
@@ -6172,7 +6166,7 @@ class MessageHandler(ABC):
                 payload={"error": rejection.message or rejection.code, "code": rejection.code},
                 event_type=EventType.CHAT_ERROR, metadata=msg.metadata,
             ))
-            return False
+            return
         if isinstance(result, DirectResponse):
             operation = get_message_trace(msg)
             if operation is not None:
@@ -6201,7 +6195,7 @@ class MessageHandler(ABC):
                 event_type=EventType.CHAT_PROCESSING_STATUS, metadata=msg.metadata,
             ))
         if isinstance(result, DirectResponse):
-            return False
+            return
         if isinstance(result, (Dropped, Rejected)):
             operation = get_message_trace(msg)
             if operation is not None:
@@ -6215,7 +6209,7 @@ class MessageHandler(ABC):
                 await self.publish_robot_messages(
                     self._build_error_out_message(msg, error)
                 )
-            return False
+            return
         if not isinstance(result, NormalizedMessages):
             raise TypeError("invalid message normalization result")
         operation = get_message_trace(msg)
@@ -6231,7 +6225,6 @@ class MessageHandler(ABC):
                 event_type=EventType.CHAT_PROCESSING_STATUS, metadata=msg.metadata,
             ))
         fallback_params = next(iter(native_params.values()))[0] if len(native_params) == 1 else params
-        handed_off_any = False
         started_streams: list[str] = []
         for index, message in enumerate(result.messages):
             matched = native_params.get(id(message))
@@ -6280,12 +6273,6 @@ class MessageHandler(ABC):
             started_streams.extend(
                 rid for rid in self._stream_tasks if rid not in before_streams
             )
-            handed_off_any = handed_off or handed_off_any
-        if handed_off_any and getattr(msg, "_gateway_trace_continuation", None) is not None:
-            # 队列续跑消息的 continuation 持有只能由父循环释放；子消息是副本，
-            # 不能代替原消息收尾，否则该持有会一直悬挂。
-            return False
-        return handed_off_any
 
     async def _abort_normalized_child_streams(self, request_ids: list[str]) -> None:
         """Cancel child streams started before a normalized dispatch failed."""
@@ -6740,7 +6727,9 @@ class MessageHandler(ABC):
 
                 if msg.req_method == ReqMethod.CHAT_SEND:
                     result, params, native_params = await self._normalize_chat_message(msg, is_session_input)
-                    handed_off = await self._consume_normalized_messages(msg, result, params, native_params)
+                    # Each child holds a continuation, even for a single normalized message.
+                    # Only the original producer can mark dispatch complete in finally.
+                    await self._consume_normalized_messages(msg, result, params, native_params)
                     continue
 
                 logger.debug(
@@ -6786,8 +6775,7 @@ class MessageHandler(ABC):
                     if operation is not None and not handed_off:
                         complete_request_trace(msg, outcome)
                     if not handed_off:
-                        # handed_off 为 True 表示 continuation 已交给派发/续跑路径；续跑消息
-                        # 是否回传 False 由 _consume_normalized_messages 决定，这里只在未交接时兜底释放。
+                        # 归一化子任务各自释放持有。这里释放原消息可能携带的续跑引用。
                         release_request_continuation(msg, reason="task_cancelled" if outcome == "cancelled" else "")
                     trace_scope.__exit__(None, None, None)
 
@@ -6867,7 +6855,7 @@ class MessageHandler(ABC):
             async for chunk in self.agent_client.send_request_stream(env):
                 _proc_count += 1
                 operation = getattr(env, "_gateway_trace_operation", None)
-                if operation is not None and self._is_failed_chunk(chunk):
+                if operation is not None and is_failed_agent_chunk(chunk):
                     operation.record_outcome("failed")
                 if _proc_count <= 3:
                     _pl = getattr(chunk, "payload", None) or {}
