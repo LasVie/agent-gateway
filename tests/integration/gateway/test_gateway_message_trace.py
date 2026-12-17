@@ -7,6 +7,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 from opentelemetry import trace
+from opentelemetry.proto.trace.v1.trace_pb2 import Span
 from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
     ExportTraceServiceRequest,
     ExportTraceServiceResponse,
@@ -15,13 +16,14 @@ from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExport
 from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.sampling import ALWAYS_ON, ParentBased
 from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 from e2a.agent_models import AgentResponse, AgentResponseChunk
 from e2a.models import E2AEnvelope
 from e2a.wire_codec import encode_agent_response_for_wire, encode_agent_chunk_for_wire
 from e2a.message import ReqMethod
 
-from agent_gateway import app_gateway, telemetry
+from agent_gateway import telemetry
 from agent_gateway.application import inbound
 from agent_gateway.application.inbound import MessagePreprocessor
 from agent_gateway.channel_manager.base import RobotMessageRouter
@@ -87,6 +89,32 @@ def spans(requests):
             for scope in resource.scope_spans for span in scope.spans]
 
 
+def assert_delivery_chain(found, operation, traceparent, *, sampled, stream, outcome):
+    """Match the actual OTLP parent ids on both sides of the E2A wire."""
+    _, wire_id, wire_parent, flags = traceparent.split("-")
+    assert bool(int(flags, 16) & 1) is sampled
+    assert wire_id == operation.trace_id
+    roots = [s for s in found if s.name == "gw.session.message"]
+    calls = [s for s in found if s.name == "gw.e2a.request"]
+    children = [s for s in found if s.name == "controlled.agent"]
+    assert len(roots) == len(calls) == len(children) == int(sampled)
+    if not sampled:
+        assert int(wire_parent, 16) == operation.span.get_span_context().span_id
+        return
+    root, call, child = roots[0], calls[0], children[0]
+    assert root.trace_id == call.trace_id == child.trace_id == bytes.fromhex(wire_id)
+    assert int.from_bytes(root.span_id, "big") == operation.span.get_span_context().span_id
+    assert call.kind == Span.SPAN_KIND_CLIENT
+    assert call.parent_span_id == root.span_id
+    assert child.parent_span_id == call.span_id == bytes.fromhex(wire_parent)
+    attrs = {attr.key: attr.value for attr in call.attributes}
+    assert attrs["request_id"].string_value == operation.request_id
+    assert attrs["rpc.method"].string_value == operation.method
+    assert attrs["is_stream"].bool_value is stream
+    assert attrs["gateway.outcome"].string_value == outcome
+    assert [event.name for event in call.events] == ["send.returned", "response.first", "response.received"]
+
+
 class ClientSocket:
     closed = False
     remote_address = ("127.0.0.1", 12345)
@@ -98,6 +126,11 @@ class ClientSocket:
         self.sent = []
         self.fail_send = False
 
+    @property
+    def responses(self) -> list[dict]:
+        # The same connection also carries events such as client.declarations.
+        return [frame for frame in self.sent if frame["type"] == "res"]
+
     async def send(self, value):
         frame = json.loads(value)
         self.entered.set()
@@ -108,12 +141,24 @@ class ClientSocket:
         self.sent.append(frame)
 
 
+@pytest.fixture
+def agent_tracer(collector):
+    # The Gateway sampler intentionally re-evaluates remote *browser* parents.
+    # An AgentServer instead follows the incoming Gateway sampling decision.
+    endpoint, _ = collector
+    downstream = provider(endpoint, 'controlled-agent', sampler=ParentBased(ALWAYS_ON))
+    try:
+        yield downstream.get_tracer('controlled-agent')
+    finally:
+        downstream.shutdown()
+
+
 class AgentSocket:
     closed = False
 
-    def __init__(self, client, runtime):
+    def __init__(self, client, tracer=None):
         self.client = client
-        self.runtime = runtime
+        self.tracer = tracer
         self.entered = asyncio.Event()
         self.release = asyncio.Event()
         self.operation = None
@@ -129,9 +174,9 @@ class AgentSocket:
         await self.release.wait()
         if self.fail_send:
             raise OSError("controlled agent send failure")
-        if self.runtime.provider is not None:
+        if self.tracer is not None:
             parent = TraceContextTextMapPropagator().extract({"traceparent": self.envelope.traceparent})
-            with self.runtime.provider.get_tracer("controlled-agent").start_as_current_span(
+            with self.tracer.start_as_current_span(
                 "controlled.agent", context=parent,
             ):
                 pass
@@ -147,9 +192,9 @@ class AgentSocket:
 class UnaryAgentSocket:
     closed = False
 
-    def __init__(self, client, runtime, response_ok=True):
+    def __init__(self, client, tracer, response_ok=True):
         self.client = client
-        self.runtime = runtime
+        self.tracer = tracer
         self.response_ok = response_ok
         self.entered = asyncio.Event()
         self.release = asyncio.Event()
@@ -163,8 +208,7 @@ class UnaryAgentSocket:
         envelope = E2AEnvelope.from_dict(json.loads(value))
         self.requests.append(envelope)
         parent = TraceContextTextMapPropagator().extract({"traceparent": envelope.traceparent})
-        tracer = self.runtime.provider.get_tracer("controlled-agent")
-        with tracer.start_as_current_span("controlled.agent", context=parent):
+        with self.tracer.start_as_current_span("controlled.agent", context=parent):
             response = AgentResponse(
                 request_id=envelope.request_id, channel_id="web",
                 ok=self.response_ok, payload={"models": []},
@@ -182,7 +226,7 @@ async def wait_finished(operation):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("response_ok", [True, False])
 @pytest.mark.parametrize("req_method", [
-    ReqMethod.MODELS_LIST, ReqMethod.SESSION_LIST, ReqMethod.CONFIG_GET,
+    ReqMethod.MODELS_LIST, ReqMethod.SESSION_LIST, ReqMethod.CONFIG_GET, ReqMethod.MODELS_GET,
 ])
 @pytest.mark.parametrize("incoming", [
     {"traceparent": "00-11111111111111111111111111111111-2222222222222222-01"},
@@ -190,7 +234,7 @@ async def wait_finished(operation):
     None,
 ])
 async def test_registered_unary_exports_after_actual_client_write(
-    collector, monkeypatch, response_ok, req_method, incoming,
+    collector, agent_tracer, monkeypatch, response_ok, req_method, incoming,
 ):
     endpoint, requests = collector
     monkeypatch.delenv("OTEL_ENABLED", raising=False)
@@ -202,7 +246,7 @@ async def test_registered_unary_exports_after_actual_client_write(
         user_id_formatter=lambda value: mask_sensitive(f"user_id={value}").removeprefix("user_id="),
     )
     client = WebSocketAgentServerClient()
-    agent = UnaryAgentSocket(client, runtime, response_ok)
+    agent = UnaryAgentSocket(client, agent_tracer, response_ok)
     client._ws = agent
     client._server_ready = True
     channel = WebChannel(WebChannelConfig(enabled=True), RobotMessageRouter())
@@ -222,6 +266,7 @@ async def test_registered_unary_exports_after_actual_client_write(
         )
 
     channel.register_method(req_method.value, proxy_request)
+    await channel.ensure_extensions()
     task = asyncio.create_task(channel._handle_raw_message(socket, json.dumps({
         "type": "req", "id": "rpc-example", "method": req_method.value, "params": {},
         "trace_context": incoming,
@@ -239,37 +284,37 @@ async def test_registered_unary_exports_after_actual_client_write(
         assert operation.delivery_pending and not operation.finished
         runtime.provider.force_flush(timeout_millis=5000)
         assert not any(span.name == "gw.session.message" for span in spans(requests))
+        assert sum(s.name == "gw.e2a.request" for s in spans(requests)) == int(req_method == ReqMethod.MODELS_GET)
 
         socket.release.set()
         await asyncio.wait_for(wait_finished(operation), 5)
         runtime.provider.force_flush(timeout_millis=5000)
         found = spans(requests)
-        roots = [span for span in found if span.name == "gw.session.message"]
-        assert len(roots) == 1
-        root = roots[0]
-        child = next(span for span in found if span.name == "controlled.agent")
-        assert child.trace_id == root.trace_id
-        assert child.parent_span_id == root.span_id
-        assert root.trace_id.hex() == operation.trace_id
+        # Control RPCs finish locally too, but only the business request is exported.
+        sampled = req_method == ReqMethod.MODELS_GET
+        assert_delivery_chain(
+            found, operation, agent.requests[0].traceparent, sampled=sampled,
+            stream=False, outcome="success" if response_ok else "failed",
+        )
         if incoming is not None:
-            assert root.trace_id.hex() == "1" * 32
+            assert operation.trace_id == "1" * 32
         else:
-            assert int(root.trace_id.hex(), 16) != 0
+            assert int(operation.trace_id, 16) != 0
         if incoming is not None and "traceparent" in incoming:
-            assert root.parent_span_id.hex() == "2" * 16
+            assert operation.span.parent.span_id == int("2" * 16, 16)
         else:
-            assert root.parent_span_id == b""
-        attributes = {item.key: item.value.string_value for item in root.attributes}
+            assert operation.span.parent is None
+        attributes = operation.span.attributes
         assert attributes["request_id"] == "rpc-example"
         assert attributes["method"] == req_method.value
         assert attributes["gateway.outcome"] == ("success" if response_ok else "failed")
         assert "alice" not in attributes["user_id"]
         assert "fp:" in attributes["user_id"]
-        assert {event.name for event in root.events} >= {
+        assert {event.name for event in operation.span.events} >= {
             "received", "send.returned", "response.received", "client.written",
         }
         assert all(path == "/v1/traces" for path, _ in requests)
-        responses = [frame for frame in socket.sent if frame["type"] == "res"]
+        responses = socket.responses
         assert len(responses) == 1
         assert responses[0]["id"] == "rpc-example"
         assert responses[0]["ok"] is response_ok
@@ -292,12 +337,16 @@ async def test_registered_unary_exports_after_actual_client_write(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('method', ['chat.send', 'history.get', 'command.goal'])
+@pytest.mark.parametrize('method,action', [
+    ('chat.send', None), ('history.get', None), ('command.goal', 'set'), ('command.goal', 'resume'),
+])
 @pytest.mark.parametrize('incoming', [
     {'traceparent': '00-11111111111111111111111111111111-2222222222222222-01'},
     {'trace_id': '11111111-1111-1111-1111-111111111111'},
 ])
-async def test_stream_trace_waits_for_producer_and_web_writer(collector, monkeypatch, method, incoming):
+async def test_stream_trace_waits_for_producer_and_web_writer(
+    collector, agent_tracer, monkeypatch, method, action, incoming,
+):
     endpoint, requests = collector
     monkeypatch.delenv('OTEL_ENABLED', raising=False)
     monkeypatch.delenv('OTEL_TRACES_SAMPLER', raising=False)
@@ -319,7 +368,7 @@ async def test_stream_trace_waits_for_producer_and_web_writer(collector, monkeyp
         user_id_formatter=lambda value: mask_sensitive(f'user_id={value}').removeprefix('user_id='),
     )
     client = WebSocketAgentServerClient()
-    agent = AgentSocket(client, runtime)
+    agent = AgentSocket(client, agent_tracer)
     client._ws = agent
     client._server_ready = True
     handler = MessageHandler(client, session_login_bindings=NullSessionLoginBindings())
@@ -343,18 +392,21 @@ async def test_stream_trace_waits_for_producer_and_web_writer(collector, monkeyp
         await channel.send_response(ws, req_id, ok=True)
 
     channel.register_method('chat.send', ack)
+    # Extension imports are synchronous on first use, outside the delivery timeout.
+    await channel.ensure_extensions(socket)
     manager.register_channel_with_inbound(channel, forward)
     await handler.start_forwarding()
     await manager.start_dispatch()
     request = {
         'type': 'req', 'id': 'stream-example', 'method': method,
-        'params': ({'session_id': 'session', 'action': 'set', 'objective': 'hello',
-                    'overwrite_confirmed': True, 'mode': 'agent'}
-                   if method == 'command.goal' else {'session_id': 'session', 'content': 'hello'}),
+        'params': {'session_id': 'session', 'content': 'hello'},
         'trace_context': incoming,
     }
     if method == 'command.goal':
         request['is_stream'] = True
+        request['params'] = {'session_id': 'session', 'action': action, 'mode': 'agent'}
+        if action == 'set':
+            request['params'].update(objective='private goal', overwrite_confirmed=True)
     task = asyncio.create_task(channel._handle_raw_message(socket, json.dumps(request), {}))
     try:
         await asyncio.wait_for(agent.entered.wait(), 5)
@@ -374,7 +426,7 @@ async def test_stream_trace_waits_for_producer_and_web_writer(collector, monkeyp
         await wait_for(lambda: any(frame.get('event') == 'chat.final' for frame in socket.sent))
         assert not operation.finished
         runtime.provider.force_flush(timeout_millis=5000)
-        assert not any(span.name == 'gw.session.message' for span in spans(requests))
+        assert not any(span.name in ('gw.session.message', 'gw.e2a.request') for span in spans(requests))
 
         socket.block = True
         agent.chunk({'event_type': 'chat.delta', 'content': 'last'}, sequence=1)
@@ -392,18 +444,26 @@ async def test_stream_trace_waits_for_producer_and_web_writer(collector, monkeyp
         contents = [frame.get('payload', {}).get('content') for frame in socket.sent]
         assert 'onetwo' in contents
         runtime.provider.force_flush(timeout_millis=5000)
-        roots = [span for span in spans(requests) if span.name == 'gw.session.message']
-        assert len(roots) == 1
-        root = roots[0]
-        child = next(span for span in spans(requests) if span.name == 'controlled.agent')
-        assert root.trace_id.hex() == '1' * 32
-        assert root.parent_span_id.hex() == ('2' * 16 if 'traceparent' in incoming else '')
-        assert child.trace_id == root.trace_id and child.parent_span_id == root.span_id
-        assert {event.name for event in root.events} >= {'received', 'send.returned', 'response.received', 'client.written'}
-        attributes = {item.key: item.value.string_value for item in root.attributes}
+        sampled = method != 'history.get'
+        assert_delivery_chain(
+            spans(requests), operation, agent.envelope.traceparent, sampled=sampled,
+            stream=True, outcome="success",
+        )
+        assert operation.trace_id == '1' * 32
+        if sampled:
+            root = next(span for span in spans(requests) if span.name == 'gw.session.message')
+            assert root.parent_span_id.hex() == ('2' * 16 if 'traceparent' in incoming else '')
+        assert {event.name for event in operation.span.events} >= {
+            'received', 'send.returned', 'response.received', 'client.written',
+        }
+        attributes = operation.span.attributes
         assert attributes['gateway.outcome'] == 'success'
         assert attributes['method'] == method
         assert attributes['request_id'] == 'stream-example'
+        if method == 'command.goal':
+            assert attributes['goal.action'] == action
+            assert agent.envelope.params['action'] == action
+            assert b'private goal' not in root.SerializeToString()
         assert 'alice' not in attributes['user_id']
         assert not channel._request_traces
         assert not client._message_queues
@@ -421,8 +481,13 @@ async def test_stream_trace_waits_for_producer_and_web_writer(collector, monkeyp
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('method,action', [
+    ('chat.send', None), ('command.goal', 'set'), ('history.get', None),
+])
 @pytest.mark.parametrize('failure', ['send', 'cancel', 'writer', 'queue_full'])
-async def test_stream_trace_finishes_on_failure_or_cancellation(collector, monkeypatch, failure):
+async def test_stream_trace_finishes_on_failure_or_cancellation(
+    collector, agent_tracer, monkeypatch, failure, method, action,
+):
     endpoint, requests = collector
     monkeypatch.delenv('OTEL_ENABLED', raising=False)
     monkeypatch.delenv('OTEL_TRACES_SAMPLER', raising=False)
@@ -444,7 +509,7 @@ async def test_stream_trace_finishes_on_failure_or_cancellation(collector, monke
         user_id_formatter=lambda value: mask_sensitive(f'user_id={value}').removeprefix('user_id='),
     )
     client = WebSocketAgentServerClient()
-    agent = AgentSocket(client, runtime)
+    agent = AgentSocket(client, agent_tracer)
     agent.fail_send = failure == 'send'
     client._ws = agent
     client._server_ready = True
@@ -468,11 +533,17 @@ async def test_stream_trace_finishes_on_failure_or_cancellation(collector, monke
     manager.register_channel_with_inbound(channel, forward)
     await handler.start_forwarding()
     await manager.start_dispatch()
-    task = asyncio.create_task(channel._handle_raw_message(socket, json.dumps({
-        'type': 'req', 'id': 'failed-stream', 'method': 'history.get',
+    request = {
+        'type': 'req', 'id': 'failed-stream', 'method': method,
         'params': {'session_id': 'session'},
         'trace_context': {'trace_id': '11111111-1111-1111-1111-111111111111'},
-    }), {}))
+    }
+    if method == 'command.goal':
+        request['is_stream'] = True
+        request['params'] = {'session_id': 'session', 'action': action, 'mode': 'agent'}
+        if action == 'set':
+            request['params'].update(objective='failure goal', overwrite_confirmed=True)
+    task = asyncio.create_task(channel._handle_raw_message(socket, json.dumps(request), {}))
     try:
         await asyncio.wait_for(agent.entered.wait(), 5)
         operation = agent.operation
@@ -506,9 +577,20 @@ async def test_stream_trace_finishes_on_failure_or_cancellation(collector, monke
             agent.release.set()
         await wait_for(lambda: operation.finished)
         runtime.provider.force_flush(timeout_millis=5000)
+        # Control-plane history stays unexported; user turns and goal execution are exported.
+        sampled = method != 'history.get'
+        assert bool(int(agent.envelope.traceparent.split('-')[3], 16) & 1) is sampled
         roots = [span for span in spans(requests) if span.name == 'gw.session.message']
-        assert len(roots) == 1
-        attributes = {item.key: item.value.string_value for item in roots[0].attributes}
+        assert len(roots) == int(sampled)
+        calls = [span for span in spans(requests) if span.name == 'gw.e2a.request']
+        assert len(calls) == int(sampled)
+        if sampled:
+            call = calls[0]
+            assert call.parent_span_id == roots[0].span_id
+            assert call.span_id.hex() == agent.envelope.traceparent.split('-')[2]
+            outcome = next(a.value.string_value for a in call.attributes if a.key == 'gateway.outcome')
+            assert outcome == {'send': 'failed', 'cancel': 'cancelled'}.get(failure, 'success')
+        attributes = operation.span.attributes
         expected = {'send': 'failed', 'cancel': 'cancelled', 'writer': 'incomplete', 'queue_full': 'incomplete'}
         assert attributes['gateway.outcome'] == expected[failure]
         if failure == 'writer':
@@ -553,7 +635,7 @@ async def test_stream_business_delivery_without_tracing(collector, monkeypatch, 
         user_id_formatter=lambda value: mask_sensitive(f'user_id={value}').removeprefix('user_id='),
     )
     client = WebSocketAgentServerClient()
-    agent = AgentSocket(client, runtime)
+    agent = AgentSocket(client)
     client._ws = agent
     client._server_ready = True
     handler = MessageHandler(client, session_login_bindings=NullSessionLoginBindings())
@@ -617,8 +699,8 @@ async def test_stream_business_delivery_without_tracing(collector, monkeypatch, 
         await asyncio.wait_for(telemetry.shutdown_gateway_telemetry(), 5)
 
 
-def provider(endpoint, name):
-    result = TracerProvider(resource=Resource.create({'service.name': name}), shutdown_on_exit=False)
+def provider(endpoint, name, *, sampler=None):
+    result = TracerProvider(resource=Resource.create({'service.name': name}), sampler=sampler, shutdown_on_exit=False)
     result.add_span_processor(SimpleSpanProcessor(OTLPSpanExporter(endpoint=endpoint + '/v1/traces')))
     return result
 
@@ -633,14 +715,15 @@ def exported(requests):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('mode', ['sampled', 'unsampled', 'disabled'])
-async def test_three_provider_wire_acceptance_and_request_isolation(collector, monkeypatch, mode):
+@pytest.mark.parametrize('method', [ReqMethod.MODELS_LIST, ReqMethod.MODELS_GET])
+async def test_three_provider_wire_acceptance_and_request_isolation(collector, monkeypatch, mode, method):
     endpoint, requests = collector
     monkeypatch.delenv('OTEL_ENABLED', raising=False)
     monkeypatch.setenv('OTEL_TRACES_SAMPLER', 'always_off' if mode == 'unsampled' else 'always_on')
     monkeypatch.setattr(telemetry, '_runtime', None)
     monkeypatch.setattr(trace, 'get_tracer_provider', lambda: trace.ProxyTracerProvider())
     browser = provider(endpoint, 'controlled-browser')
-    downstream = provider(endpoint, 'controlled-downstream')
+    downstream = provider(endpoint, 'controlled-downstream', sampler=ParentBased(ALWAYS_ON))
     runtime = telemetry.configure_gateway_telemetry({'telemetry': {
         'enabled': mode != 'disabled', 'exporter': 'otlp', 'protocol': 'http', 'endpoint': endpoint,
     }})
@@ -677,9 +760,9 @@ async def test_three_provider_wire_acceptance_and_request_isolation(collector, m
     async def list_models(ws, req_id, params, session_id, *, user_id=None):
         await proxy_unary_request(channel=channel, agent_client=client, ws=ws, req_id=req_id,
                                   params=params, session_id=session_id, user_id=user_id,
-                                  req_method=ReqMethod.MODELS_LIST)
+                                  req_method=method)
 
-    channel.register_method('models.list', list_models)
+    channel.register_method(method.value, list_models)
     try:
         with browser.get_tracer('browser').start_as_current_span('browser.request') as span:
             browser_context = span.get_span_context()
@@ -687,20 +770,21 @@ async def test_three_provider_wire_acceptance_and_request_isolation(collector, m
             TraceContextTextMapPropagator().inject(carrier)
             async def request(rid, incoming):
                 await channel._handle_raw_message(socket, json.dumps({
-                    'type': 'req', 'id': rid, 'method': 'models.list', 'params': {},
+                    'type': 'req', 'id': rid, 'method': method.value, 'params': {},
                     'trace_context': incoming,
                 }), {})
             await asyncio.wait_for(asyncio.gather(
                 request('one', carrier), request('two', carrier), request('independent', None),
             ), 5)
         async def deliveries_done():
-            while len(socket.sent) != 3 or channel._request_traces:
+            while len(socket.responses) < 3 or channel._request_traces:
                 await asyncio.sleep(0.001)
         await asyncio.wait_for(deliveries_done(), 5)
         if runtime.provider:
             await asyncio.to_thread(runtime.provider.force_flush, timeout_millis=5000)
         found = exported(requests)
-        assert all(frame['ok'] and frame['payload'] == {'models': []} for frame in socket.sent)
+        assert sorted(frame['id'] for frame in socket.responses) == ['independent', 'one', 'two']
+        assert all(frame['ok'] and frame['payload'] == {'models': []} for frame in socket.responses)
         assert not client._message_queues
         assert telemetry.current_request_trace() is None
         if mode == 'disabled':
@@ -714,21 +798,32 @@ async def test_three_provider_wire_acceptance_and_request_isolation(collector, m
             assert one[1] == two[1] == format(browser_context.trace_id, '032x')
             assert one[2] != two[2]
             assert independent[1] != one[1]
-            # OpenTelemetry 1.45.2 marks locally generated trace IDs with 0x02.
-            assert one[3] == two[3] == ('03' if mode == 'sampled' else '02')
+            # A control-plane method stays capped even under an always-on policy.
+            sampled = mode == 'sampled' and method != ReqMethod.MODELS_LIST
+            assert bool(int(one[3], 16) & 1) is sampled
+            assert bool(int(two[3], 16) & 1) is sampled
             roots = [span for name, span in found if name == 'jiuwenswarm-gateway' and span.name == 'gw.session.message']
-            if mode == 'unsampled':
-                assert not roots
+            calls = [span for name, span in found if name == 'jiuwenswarm-gateway' and span.name == 'gw.e2a.request']
+            children = [span for name, span in found if name == 'controlled-downstream']
+            if not sampled:
+                assert not roots and not calls and not children
             else:
                 assert len(roots) == 3, ([(name, span.name) for name, span in found], telemetry.gateway_telemetry_stats())
                 browser_spans = [span for name, span in found if name == 'controlled-browser']
-                children = [span for name, span in found if name == 'controlled-downstream']
                 assert len(browser_spans) == 1 and len(children) == 3
                 linked = [root for root in roots if root.trace_id == browser_spans[0].trace_id]
                 assert len(linked) == 2
                 assert all(root.parent_span_id == browser_spans[0].span_id for root in linked)
-                assert all(any(child.trace_id == root.trace_id and child.parent_span_id == root.span_id
-                               for child in children) for root in roots)
+                assert len(calls) == 3
+                assert {(call.trace_id, call.parent_span_id) for call in calls} == {
+                    (root.trace_id, root.span_id) for root in roots
+                }
+                assert {(child.trace_id, child.parent_span_id) for child in children} == {
+                    (call.trace_id, call.span_id) for call in calls
+                }
+                for call in calls:
+                    rid = next(a.value.string_value for a in call.attributes if a.key == 'request_id')
+                    assert captured[rid].traceparent.split('-')[2] == call.span_id.hex()
     finally:
         await channel._shutdown_all_writers()
         await telemetry.shutdown_gateway_telemetry()
@@ -798,15 +893,16 @@ async def test_collector_failure_does_not_block_web_messages(monkeypatch, failur
     async def list_models(ws, req_id, params, session_id, *, user_id=None):
         await proxy_unary_request(channel=channel, agent_client=client, ws=ws, req_id=req_id,
                                   params=params, session_id=session_id, user_id=user_id,
-                                  req_method=ReqMethod.MODELS_LIST)
+                                  req_method=ReqMethod.MODELS_GET)
 
-    channel.register_method('models.list', list_models)
+    # A business method, so an export is really attempted against the failing collector.
+    channel.register_method('models.get', list_models)
 
     async def send(rid):
         await channel._handle_raw_message(socket, json.dumps({
-            'type': 'req', 'id': rid, 'method': 'models.list', 'params': {},
+            'type': 'req', 'id': rid, 'method': 'models.get', 'params': {},
         }), {})
-        while not any(frame['id'] == rid for frame in socket.sent):
+        while not any(frame['id'] == rid for frame in socket.responses):
             await asyncio.sleep(0.001)
 
     try:
@@ -814,7 +910,8 @@ async def test_collector_failure_does_not_block_web_messages(monkeypatch, failur
         await asyncio.wait_for(send('first'), 3)
         assert await asyncio.to_thread(entered.wait, 3)
         await asyncio.wait_for(send('during-export'), 3)
-        assert all(frame['ok'] and frame['payload'] == {'models': []} for frame in socket.sent)
+        assert [frame['id'] for frame in socket.responses] == ['first', 'during-export']
+        assert all(frame['ok'] and frame['payload'] == {'models': []} for frame in socket.responses)
         assert not channel._request_traces
         assert not client._message_queues
     finally:
