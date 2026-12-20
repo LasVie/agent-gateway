@@ -9,6 +9,7 @@ from agent_gateway.config.logging import LoggingConfigRepository, db_logging_cod
 from agent_gateway.config.memory import DbBodySectionCodec, MemoryConfigRepository
 from agent_gateway.config.permissions import PermissionsConfigRepository, YamlSectionCodec
 from agent_gateway.config.section import SectionDocument
+from agent_gateway.storage import FileLayout, FilePersistentBackend, StoreLayout, StoreRegistry
 from agent_gateway.storage.protocols.persistent import PersistentStore
 from agent_gateway.storage.revision import RevisionConflictError
 
@@ -118,16 +119,79 @@ async def test_memory_document_writes_use_one_read_and_increment_revision(overwr
 async def test_yaml_replace_drops_old_fields_without_reloading_the_section():
     store = AsyncMock(spec=PersistentStore)
     repo = PermissionsConfigRepository(store, YamlSectionCodec())
-    store.list.return_value = [{"enabled": True, "obsolete": True}]
+    row = {"enabled": True, "obsolete": True}
+    store.list.return_value = [row]
     store.create.side_effect = lambda name, record: record
 
     saved = await repo.replace({"enabled": False})
 
     assert saved.body == {"enabled": False}
     store.list.assert_awaited_once_with("permissions_config", limit=1)
-    store.delete.assert_awaited_once_with("permissions_config", {})
+    store.delete.assert_awaited_once_with(
+        "permissions_config",
+        row,
+        expected=row,
+    )
     store.create.assert_awaited_once_with("permissions_config", {"enabled": False})
     store.update.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("repository", "section", "initial", "recreated", "body"),
+    [
+        (
+            PermissionsConfigRepository,
+            "permissions",
+            {},
+            {"enabled": True, "obsolete": True},
+            {"enabled": False},
+        ),
+        (
+            PermissionsConfigRepository,
+            "permissions",
+            {"enabled": True, "obsolete": True},
+            {"enabled": True, "extra": True},
+            {"enabled": False},
+        ),
+        (
+            LoggingConfigRepository,
+            "logging",
+            {"level": "INFO", "obsolete": True},
+            {"level": "INFO", "extra": True},
+            {"level": "DEBUG"},
+        ),
+    ],
+)
+async def test_yaml_replace_after_concurrent_recreation(
+    tmp_path,
+    monkeypatch,
+    repository,
+    section,
+    initial,
+    recreated,
+    body,
+):
+    registry = StoreRegistry()
+    name = f"{section}_config"
+    layout = FileLayout(path=str(tmp_path / "config.yaml"), format="yaml", yaml_pointer=f"/{section}")
+    registry.register(name, StoreLayout(file=layout))
+    store = FilePersistentBackend(registry=registry)
+    writer = FilePersistentBackend(registry=registry)
+    await writer.create(name, initial)
+    original_list = store.list
+
+    async def recreate_after_read(name, **kwargs):
+        rows = await original_list(name, **kwargs)
+        monkeypatch.setattr(store, "list", original_list)
+        assert await writer.delete(name, initial, expected=initial)
+        await writer.create(name, recreated)
+        return rows
+
+    monkeypatch.setattr(store, "list", recreate_after_read)
+    saved = await repository(store, YamlSectionCodec()).replace(body)
+
+    assert saved.body == body
+    assert await writer.list(name) == [body]
 
 
 async def test_direct_upsert_discovers_an_absent_row_once():
